@@ -1,0 +1,10 @@
+[package]
+name = "fido-sim"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Host simulator of the authenticator: CTAPHID packets over stdin/stdout"
+
+[dependencies]
+fido-core = { path = "../fido-core" }
+embassy-futures = "0.1"

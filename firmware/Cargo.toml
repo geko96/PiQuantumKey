@@ -1,0 +1,30 @@
+[package]
+name = "piquantumkey"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "FIDO2 authenticator firmware with post-quantum credentials for the Raspberry Pi Pico 2 / Pico 2 W (RP2350)"
+
+[dependencies]
+fido-core = { path = "../fido-core" }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+embassy-rp = { version = "0.10", features = ["rp235xa", "time-driver", "critical-section-impl"] }
+embassy-time = "0.5"
+embassy-usb = { version = "0.6", default-features = false }
+embassy-futures = "0.1"
+sequential-storage = "8"
+embedded-alloc = "0.7"
+static_cell = "2"
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = 2
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
