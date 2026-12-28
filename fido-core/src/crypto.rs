@@ -2,6 +2,7 @@
 //!
 //! Classical: ECDSA P-256 (ES256), ECDH P-256 (PIN/UV protocols 1 and 2).
 //! Post-quantum: ML-DSA-44/65/87 (FIPS 204) credential signatures.
+//! SSH: composite ML-DSA-44 + Ed25519 signatures (`ssh-mldsa44-ed25519`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,7 +13,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Signer;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -191,10 +192,10 @@ macro_rules! mldsa {
         }
 
         #[inline(never)]
-        fn $sign_inner(sk: &[u8], msg: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
+        fn $sign_inner(sk: &[u8], msg: &[u8], ctx: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
             let mut key =
                 libcrux_ml_dsa::MLDSASigningKey::new(sk.try_into().expect("signing key size"));
-            let out = match libcrux_ml_dsa::$module::portable::sign(&key, msg, &[], *rnd) {
+            let out = match libcrux_ml_dsa::$module::portable::sign(&key, msg, ctx, *rnd) {
                 Ok(sig) => sig.as_ref().to_vec(),
                 // Only possible if rejection sampling does not terminate,
                 // which has negligible probability.
@@ -204,14 +205,14 @@ macro_rules! mldsa {
             out
         }
 
-        /// ML-DSA.Sign with an empty context, hedged with `rnd`.
-        fn $sign(seed: &[u8; 32], msg: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
+        /// ML-DSA.Sign with context `ctx`, hedged with `rnd`.
+        fn $sign(seed: &[u8; 32], msg: &[u8], ctx: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
             let mut sk = vec![0u8; $sk_len];
             let mut vk = vec![0u8; $vk_len];
             // Key generation returns before signing starts, so their stack
             // frames are never live at the same time.
             $keygen(seed, &mut sk, &mut vk);
-            let out = $sign_inner(&sk, msg, rnd);
+            let out = $sign_inner(&sk, msg, ctx, rnd);
             sk.zeroize();
             out
         }
@@ -299,10 +300,74 @@ pub fn public_key_cose(alg: Alg, seed: &[u8; 32]) -> Vec<u8> {
 pub fn sign(alg: Alg, seed: &[u8; 32], msg: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
     match alg {
         Alg::Es256 => p256_sign_der(&p256_from_seed(seed), msg),
-        Alg::MlDsa44 => mldsa44_sign(seed, msg, rnd),
-        Alg::MlDsa65 => mldsa65_sign(seed, msg, rnd),
-        Alg::MlDsa87 => mldsa87_sign(seed, msg, rnd),
+        Alg::MlDsa44 => mldsa44_sign(seed, msg, &[], rnd),
+        Alg::MlDsa65 => mldsa65_sign(seed, msg, &[], rnd),
+        Alg::MlDsa87 => mldsa87_sign(seed, msg, &[], rnd),
     }
+}
+
+// SSH composite signatures: ML-DSA-44 + Ed25519
+// (draft-ietf-sshm-composite-sigs, MLDSA44-Ed25519-SHA512 of the LAMPS
+// composite signatures draft).
+
+/// Private key: ML-DSA-44 seed (32 bytes) followed by the Ed25519 seed (32).
+pub const SSH_SEED_LEN: usize = 64;
+/// Public key: ML-DSA-44 public key (1312 bytes) followed by Ed25519 (32).
+pub const SSH_PUBLIC_KEY_LEN: usize = 1312 + 32;
+/// Signature: ML-DSA-44 signature (2420 bytes) followed by Ed25519 (64).
+pub const SSH_SIGNATURE_LEN: usize = 2420 + 64;
+
+const COMPOSITE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+const COMPOSITE_LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+
+fn ssh_seeds(seed: &[u8; SSH_SEED_LEN]) -> ([u8; 32], [u8; 32]) {
+    let mut mldsa = [0u8; 32];
+    let mut ed = [0u8; 32];
+    mldsa.copy_from_slice(&seed[..32]);
+    ed.copy_from_slice(&seed[32..]);
+    (mldsa, ed)
+}
+
+#[inline(never)]
+fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+#[inline(never)]
+fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    use ed25519_dalek::Signer;
+    ed25519_dalek::SigningKey::from_bytes(seed).sign(msg).to_bytes()
+}
+
+/// Composite public key (`mldsa_pk || ed25519_pk`) of the SSH key `seed`.
+pub fn ssh_public_key(seed: &[u8; SSH_SEED_LEN]) -> Vec<u8> {
+    let (mut mldsa, mut ed) = ssh_seeds(seed);
+    let mut pk = mldsa_public(Alg::MlDsa44, &mldsa);
+    pk.extend_from_slice(&ed25519_public(&ed));
+    mldsa.zeroize();
+    ed.zeroize();
+    pk
+}
+
+/// Composite signature (`mldsa_sig || ed25519_sig`) of `msg`. Both
+/// algorithms sign `M' = Prefix || Label || len(ctx) || ctx || SHA-512(msg)`
+/// with an empty `ctx`; ML-DSA uses the label as its own context string and
+/// is hedged with `rnd`. Returns an empty vector if signing fails.
+pub fn ssh_sign(seed: &[u8; SSH_SEED_LEN], msg: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(COMPOSITE_PREFIX.len() + COMPOSITE_LABEL.len() + 1 + 64);
+    m.extend_from_slice(COMPOSITE_PREFIX);
+    m.extend_from_slice(COMPOSITE_LABEL);
+    m.push(0);
+    m.extend_from_slice(&Sha512::digest(msg));
+
+    let (mut mldsa, mut ed) = ssh_seeds(seed);
+    let mut sig = mldsa44_sign(&mldsa, &m, COMPOSITE_LABEL, rnd);
+    if !sig.is_empty() {
+        sig.extend_from_slice(&ed25519_sign(&ed, &m));
+    }
+    mldsa.zeroize();
+    ed.zeroize();
+    sig
 }
 
 // Credential ID wrapping

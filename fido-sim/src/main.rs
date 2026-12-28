@@ -1,11 +1,13 @@
 //! Runs the authenticator core on the host. 64-byte CTAPHID reports are read
 //! from stdin and written to stdout, so any FIDO2 client library can drive it
-//! (see `tools/interop_test.py`). State is kept in memory; user presence is
-//! always granted unless `--deny-presence` is passed.
+//! (see `tools/interop_test.py`). State is kept in memory, or in a file with
+//! `--state FILE`; user presence is always granted unless `--deny-presence` is
+//! passed.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use embassy_futures::block_on;
@@ -26,6 +28,8 @@ const CONFIG: AttestationConfig = AttestationConfig {
 
 struct Host {
     store: BTreeMap<u16, Vec<u8>>,
+    /// File the store is written to after every change.
+    state: Option<PathBuf>,
     urandom: File,
     start: Instant,
     presence: UserPresence,
@@ -46,18 +50,63 @@ impl Platform for Host {
     }
     async fn save(&mut self, key: u16, data: &[u8]) -> Result<(), StoreError> {
         self.store.insert(key, data.to_vec());
-        Ok(())
+        self.persist()
     }
     async fn remove(&mut self, key: u16) -> Result<(), StoreError> {
         self.store.remove(&key);
-        Ok(())
+        self.persist()
+    }
+}
+
+impl Host {
+    /// Writes the store as `key(2) || length(4) || data` records.
+    fn persist(&self) -> Result<(), StoreError> {
+        let Some(path) = &self.state else {
+            return Ok(());
+        };
+        let mut out = Vec::new();
+        for (key, data) in &self.store {
+            out.extend_from_slice(&key.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, path)).map_err(|_| StoreError)
+    }
+
+    fn restore(data: &[u8]) -> Option<BTreeMap<u16, Vec<u8>>> {
+        let mut store = BTreeMap::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_first_chunk::<6>()?;
+            let key = u16::from_be_bytes([head[0], head[1]]);
+            let len = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            if len > tail.len() {
+                return None;
+            }
+            store.insert(key, tail[..len].to_vec());
+            rest = &tail[len..];
+        }
+        Some(store)
     }
 }
 
 fn main() {
-    let deny = std::env::args().any(|a| a == "--deny-presence");
+    let args: Vec<String> = std::env::args().collect();
+    let deny = args.iter().any(|a| a == "--deny-presence");
+    let state = args.iter().position(|a| a == "--state").map(|i| {
+        PathBuf::from(args.get(i + 1).expect("--state needs a file name"))
+    });
+    let store = match &state {
+        Some(path) if path.exists() => {
+            let data = std::fs::read(path).expect("read state file");
+            Host::restore(&data).expect("corrupt state file")
+        }
+        _ => BTreeMap::new(),
+    };
     let mut host = Host {
-        store: BTreeMap::new(),
+        store,
+        state,
         urandom: File::open("/dev/urandom").expect("open /dev/urandom"),
         start: Instant::now(),
         presence: if deny {

@@ -8,7 +8,8 @@ Autenticador FIDO2 en Rust para **Raspberry Pi Pico 2 / Pico 2 W
 | `fido-core/` | Núcleo `no_std` independiente del hardware: CTAPHID, CTAP 2.1, criptografía, certificado de attestation. |
 | `firmware/`  | Firmware Embassy para el RP2350: USB HID, flash, TRNG, botón BOOTSEL. |
 | `fido-sim/`  | Simulador en PC: el mismo núcleo hablando CTAPHID por stdin/stdout. |
-| `tools/`     | `elf2uf2.py` (genera el `.uf2`) e `interop_test.py` (prueba con python-fido2 y OpenSSL). |
+| `Agent/`     | `pqkey-agent`: ssh-agent para la clave SSH post-cuántica guardada en la placa (Linux). |
+| `tools/`     | `elf2uf2.py` (genera el `.uf2`), `interop_test.py` (prueba con python-fido2 y OpenSSL) y `ssh_interop_test.sh` (prueba con OpenSSH). |
 
 ## Algoritmos
 
@@ -58,12 +59,50 @@ python3 ../tools/elf2uf2.py \
   certificado de attestation, AAGUID, VID/PID y nombres USB). El certificado
   se genera en la placa en el primer arranque y sobrevive a un reset FIDO.
 
+## Clave SSH post-cuántica
+
+La placa puede guardar una clave SSH `ssh-mldsa44-ed25519` (firma compuesta
+ML-DSA-44 + Ed25519, OpenSSH 10.6 o posterior). OpenSSH no tiene un tipo de
+clave FIDO post-cuántico, así que no pasa por FIDO: `pqkey-agent` es un
+ssh-agent que reenvía cada pedido de firma a la placa por un comando propio de
+CTAPHID (`fido-core/src/ssh.rs`). La clave privada se genera en la placa y no
+sale de ella; cada firma pide apretar BOOTSEL.
+
+```sh
+cargo build --release -p pqkey-agent      # binario: target/release/pqkey-agent
+
+pqkey-agent -C "yo@ejemplo.com" generate  # crea la clave e imprime la pública
+pqkey-agent public                        # vuelve a imprimirla (authorized_keys)
+pqkey-agent agent                         # agente en $XDG_RUNTIME_DIR/pqkey-agent.sock
+pqkey-agent delete                        # borra la clave
+```
+
+En `~/.ssh/config` del cliente:
+
+```
+Host mi-servidor
+    IdentityAgent ${XDG_RUNTIME_DIR}/pqkey-agent.sock
+    PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519
+```
+
+El servidor también necesita OpenSSH 10.6+ y aceptar el tipo
+(`PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519` en `sshd_config`). OpenSSH 10.4
+usa el nombre `ssh-mldsa44-ed25519@openssh.com`: pasar `--key-type` con ese
+nombre.
+
+- La clave SSH es independiente de FIDO: un reset FIDO no la borra, y
+  `generate` no reemplaza una clave existente (hay que borrarla antes).
+- La placa firma mensajes de hasta 7608 bytes.
+- Prueba sin hardware, contra las herramientas de OpenSSH y un `sshd` local:
+  `tools/ssh_interop_test.sh target/debug/fido-sim target/debug/pqkey-agent`.
+
 ## Estado
 
 Implementado: getInfo, makeCredential, getAssertion, getNextAssertion,
 clientPIN (protocolos 1 y 2, tokens con permisos), reset, selection,
 credentialManagement (listar y borrar), credenciales residentes (64),
-attestation `packed` con certificado propio.
+attestation `packed` con certificado propio, clave SSH
+`ssh-mldsa44-ed25519` con agente para la PC.
 
 No implementado: U2F/CTAP1, extensiones (`hmac-secret`, `credProtect`,
 `credBlob`, `largeBlob`, `minPinLength`), authenticatorConfig, attestation
@@ -73,6 +112,8 @@ Seguridad:
 
 - El almacenamiento en flash no está cifrado ni ligado a OTP/secure boot: quien
   lea la flash obtiene el secreto maestro y el hash del PIN.
+- La clave SSH no pide PIN: quien tenga la placa conectada y pueda apretar el
+  botón puede firmar con ella.
 - La attestation usa ECDSA P-256: un certificado ML-DSA más la firma y la clave
   ML-DSA de la credencial no entran en el máximo de 7609 bytes de CTAPHID.
 - La pila crece hacia el heap sin protección; el peor caso medido (firma

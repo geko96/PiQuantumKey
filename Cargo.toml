@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["fido-core", "fido-sim"]
+members = ["fido-core", "fido-sim", "Agent"]
 exclude = ["firmware"]
 
 [profile.release]

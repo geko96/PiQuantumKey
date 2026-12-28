@@ -29,6 +29,8 @@ use embassy_usb::class::hid::{
 use embassy_usb::Builder;
 use embedded_alloc::LlffHeap as Heap;
 use fido_core::ctaphid::{self, Assembler, Rx, PACKET_SIZE};
+use rand_chacha::rand_core::{RngCore, SeedableRng};
+use rand_chacha::ChaCha20Rng;
 use fido_core::{Authenticator, Platform, StoreError, UserPresence};
 use sequential_storage::cache::key_pointers::ArrayKeyPointers;
 use sequential_storage::cache::page_pointers::ArrayPagePointers;
@@ -93,7 +95,8 @@ type Storage = MapStorage<u16, Flash<'static, FLASH, Async, FLASH_SIZE>, Storage
 struct Hardware {
     reader: HidReader<'static, UsbDriver, PACKET_SIZE>,
     writer: HidWriter<'static, UsbDriver, PACKET_SIZE>,
-    trng: Trng<'static, TRNG>,
+    /// ChaCha20 DRBG seeded from the TRNG at boot.
+    rng: ChaCha20Rng,
     storage: Storage,
     bootsel: Peri<'static, BOOTSEL>,
     /// Channel of the request being processed (for keep-alives).
@@ -116,7 +119,7 @@ impl Hardware {
 
 impl Platform for Hardware {
     fn fill_random(&mut self, buf: &mut [u8]) {
-        self.trng.blocking_fill_bytes(buf);
+        self.rng.fill_bytes(buf);
     }
 
     fn now_ms(&self) -> u64 {
@@ -234,20 +237,28 @@ async fn main(_spawner: Spawner) {
 
     // Authenticator
     let flash = Flash::<_, Async, FLASH_SIZE>::new(p.FLASH, p.DMA_CH0, Irqs);
-    let mut hw = Hardware {
-        reader,
-        writer,
-        trng: Trng::new(p.TRNG, Irqs, embassy_rp::trng::Config::default()),
-        storage: MapStorage::new(
-            flash,
-            MapConfig::new(STORAGE_RANGE),
-            Cache::new(ArrayPageStates::new(), ArrayPagePointers::new(), ArrayKeyPointers::new()),
-        ),
-        bootsel: p.BOOTSEL,
-        cid: 0,
-    };
+    let mut trng = Trng::new(p.TRNG, Irqs, embassy_rp::trng::Config::default());
 
     let ctap = async {
+        // Seed the DRBG with the interrupt-driven TRNG API. The blocking API
+        // would stall (or panic on a failed entropy check) before the USB
+        // stack gets to run, and the host would fail to enumerate the device.
+        let mut seed = [0u8; 32];
+        trng.fill_bytes(&mut seed).await;
+        let mut hw = Hardware {
+            reader,
+            writer,
+            rng: ChaCha20Rng::from_seed(seed),
+            storage: MapStorage::new(
+                flash,
+                MapConfig::new(STORAGE_RANGE),
+                Cache::new(ArrayPageStates::new(), ArrayPagePointers::new(), ArrayKeyPointers::new()),
+            ),
+            bootsel: p.BOOTSEL,
+            cid: 0,
+        };
+        seed.fill(0);
+
         let mut authenticator = Authenticator::new(identity::ATTESTATION, &mut hw).await;
         let mut assembler = Assembler::new();
         loop {

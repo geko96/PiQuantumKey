@@ -15,6 +15,7 @@ pub mod ctaphid;
 pub mod der;
 pub mod error;
 pub mod platform;
+pub mod ssh;
 pub mod x509;
 
 pub use authenticator::Authenticator;

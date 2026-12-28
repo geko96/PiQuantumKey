@@ -1,0 +1,8 @@
+[package]
+name = "pqkey-agent"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "ssh-agent for the post-quantum SSH key (ssh-mldsa44-ed25519) stored on a PiQuantumKey"
+
+[dependencies]

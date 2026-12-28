@@ -13,6 +13,8 @@ pub const CMD_INIT: u8 = 0x06;
 pub const CMD_WINK: u8 = 0x08;
 pub const CMD_CBOR: u8 = 0x10;
 pub const CMD_CANCEL: u8 = 0x11;
+/// Vendor command: SSH key stored on the device (see `ssh`).
+pub const CMD_VENDOR_SSH: u8 = 0x41;
 pub const CMD_KEEPALIVE: u8 = 0x3B;
 pub const CMD_ERROR: u8 = 0x3F;
 

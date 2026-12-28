@@ -30,6 +30,7 @@ pub const FIRMWARE_VERSION: u32 = 0x0001_0000;
 const KEY_STATE: u16 = 1;
 const KEY_COUNTER: u16 = 2;
 const KEY_IDENTITY: u16 = 3;
+// 4: SSH key (`ssh::KEY_SSH`)
 const KEY_RESIDENT_BASE: u16 = 0x100;
 
 // CTAP2 commands
@@ -381,6 +382,12 @@ impl Authenticator {
                     return hid_err(ctaphid::ERR_INVALID_LEN);
                 }
                 Some((ctaphid::CMD_CBOR, self.ctap2(data, p).await))
+            }
+            ctaphid::CMD_VENDOR_SSH => {
+                if data.is_empty() {
+                    return hid_err(ctaphid::ERR_INVALID_LEN);
+                }
+                Some((ctaphid::CMD_VENDOR_SSH, crate::ssh::handle(data, p).await))
             }
             _ => hid_err(ctaphid::ERR_INVALID_CMD),
         }

@@ -1230,6 +1230,116 @@ fn ctaphid_end_to_end_with_large_post_quantum_response() {
     assert_eq!((cmd, &resp[..]), (ctaphid::CMD_PING, &b"hello"[..]));
 }
 
+/// Sends an SSH vendor request; returns Ok(data) or Err(status).
+fn ssh_cmd(a: &mut Authenticator, p: &mut Mock, sub: u8, data: &[u8]) -> Result<Vec<u8>, u8> {
+    let mut req = vec![sub];
+    req.extend_from_slice(data);
+    let (cmd, resp) = block_on(a.handle_hid(1, ctaphid::CMD_VENDOR_SSH, &req, p)).unwrap();
+    assert_eq!(cmd, ctaphid::CMD_VENDOR_SSH);
+    match resp[0] {
+        0 => Ok(resp[1..].to_vec()),
+        code => {
+            assert_eq!(resp.len(), 1);
+            Err(code)
+        }
+    }
+}
+
+/// Verifies an `ssh-mldsa44-ed25519` composite signature with independent
+/// implementations of both algorithms.
+fn verify_ssh_composite(public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use sha2::Digest;
+    if public.len() != 1312 + 32 || sig.len() != 2420 + 64 {
+        return false;
+    }
+    let label = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+    let mut m = b"CompositeAlgorithmSignatures2025".to_vec();
+    m.extend_from_slice(label);
+    m.push(0);
+    m.extend_from_slice(&sha2::Sha512::digest(msg));
+
+    let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(public[..1312].try_into().unwrap());
+    let Ok(mldsa_sig) = ml_dsa::Signature::<ml_dsa::MlDsa44>::try_from(&sig[..2420]) else {
+        return false;
+    };
+    let ed_vk = ed25519_dalek::VerifyingKey::from_bytes(public[1312..].try_into().unwrap()).unwrap();
+    let ed_sig = ed25519_dalek::Signature::from_bytes(sig[2420..].try_into().unwrap());
+    vk.verify_with_context(&m, label, &mldsa_sig) && ed_vk.verify_strict(&m, &ed_sig).is_ok()
+}
+
+#[test]
+fn ssh_key_generate_sign_delete() {
+    use fido_core::ssh::{SUB_DELETE, SUB_GENERATE, SUB_INFO, SUB_PUBLIC, SUB_SIGN};
+    let mut p = Mock::new();
+    let mut a = boot(&mut p);
+
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_INFO, &[]).unwrap(), b"PQSSH\x01");
+
+    // No key yet.
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_PUBLIC, &[]).err(), Some(error::NO_CREDENTIALS));
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_SIGN, b"m").err(), Some(error::NO_CREDENTIALS));
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_DELETE, &[]).err(), Some(error::NO_CREDENTIALS));
+
+    // Generating needs the button.
+    p.presence = UserPresence::Timeout;
+    assert_eq!(
+        ssh_cmd(&mut a, &mut p, SUB_GENERATE, &[]).err(),
+        Some(error::USER_ACTION_TIMEOUT)
+    );
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_PUBLIC, &[]).err(), Some(error::NO_CREDENTIALS));
+    p.presence = UserPresence::Present;
+    let public = ssh_cmd(&mut a, &mut p, SUB_GENERATE, &[]).unwrap();
+    assert_eq!(public.len(), crypto::SSH_PUBLIC_KEY_LEN);
+
+    // An existing key is never replaced.
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_GENERATE, &[]).err(), Some(error::NOT_ALLOWED));
+
+    // Reading the public key does not need the button; signing does.
+    let checks = p.presence_checks;
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_PUBLIC, &[]).unwrap(), public);
+    assert_eq!(p.presence_checks, checks);
+    for msg in [&b""[..], b"hello", &[0x5A; 7000]] {
+        let sig = ssh_cmd(&mut a, &mut p, SUB_SIGN, msg).unwrap();
+        assert_eq!(sig.len(), crypto::SSH_SIGNATURE_LEN);
+        assert!(verify_ssh_composite(&public, msg, &sig));
+        assert!(!verify_ssh_composite(&public, b"other", &sig));
+    }
+    assert_eq!(p.presence_checks, checks + 3);
+    p.presence = UserPresence::Timeout;
+    assert_eq!(
+        ssh_cmd(&mut a, &mut p, SUB_SIGN, b"hello").err(),
+        Some(error::USER_ACTION_TIMEOUT)
+    );
+    p.presence = UserPresence::Cancelled;
+    assert_eq!(
+        ssh_cmd(&mut a, &mut p, SUB_DELETE, &[]).err(),
+        Some(error::KEEPALIVE_CANCEL)
+    );
+    p.presence = UserPresence::Present;
+
+    // The key survives a FIDO reset and a power cycle.
+    p.now = 2_000;
+    ctap(&mut a, &mut p, 0x07, &[]).unwrap();
+    let mut a = boot(&mut p);
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_PUBLIC, &[]).unwrap(), public);
+    let sig = ssh_cmd(&mut a, &mut p, SUB_SIGN, b"after reset").unwrap();
+    assert!(verify_ssh_composite(&public, b"after reset", &sig));
+
+    // Malformed requests.
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_PUBLIC, &[1]).err(), Some(error::INVALID_LENGTH));
+    assert_eq!(ssh_cmd(&mut a, &mut p, 0x7F, &[]).err(), Some(error::INVALID_SUBCOMMAND));
+    assert_eq!(
+        block_on(a.handle_hid(1, ctaphid::CMD_VENDOR_SSH, &[], &mut p)),
+        Some((ctaphid::CMD_ERROR, vec![ctaphid::ERR_INVALID_LEN]))
+    );
+
+    // Deleting removes it for good; a new key is different.
+    ssh_cmd(&mut a, &mut p, SUB_DELETE, &[]).unwrap();
+    assert_eq!(ssh_cmd(&mut a, &mut p, SUB_PUBLIC, &[]).err(), Some(error::NO_CREDENTIALS));
+    let other = ssh_cmd(&mut a, &mut p, SUB_GENERATE, &[]).unwrap();
+    assert_ne!(other, public);
+}
+
 #[test]
 fn malformed_requests_do_not_panic() {
     let mut p = Mock::new();
